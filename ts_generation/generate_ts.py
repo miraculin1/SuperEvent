@@ -60,9 +60,9 @@ class TsGenerator:
 
         # Assuming event_batch contains events with [t, x, y, p] with p being an int with value 0 or 1
         t = event_batch[:, 0].float()
-        x = event_batch[:, 2].int()  # we use (row, column) instead of (x, y) coordinates
-        y = event_batch[:, 1].int()
-        p = event_batch[:, 3].int()
+        x = event_batch[:, 2].long()  # we use (row, column) instead of (x, y) coordinates
+        y = event_batch[:, 1].long()
+        p = event_batch[:, 3].long()
         self.time_stamps[x, y, p] = t[..., None]
 
         # Commented out for faster runtime

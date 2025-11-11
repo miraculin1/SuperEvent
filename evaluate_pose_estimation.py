@@ -21,6 +21,8 @@ from ts_generation.generate_ts import TsGenerator
 from util import visualization
 from util.eval_utils import fix_seed
 
+angles = []
+
 def predict_keypoints(args, config, ts_shape, model, events, poses, start_time, end_time, cropped_shape=None, compiled=False):
     if cropped_shape == None:
         cropped_shape = ts_shape
@@ -28,7 +30,7 @@ def predict_keypoints(args, config, ts_shape, model, events, poses, start_time, 
     ts_gen = TsGenerator(settings=settings, device=device)
 
     if args.dataset_name == "ecd":
-        events = torch.from_numpy(events).to(device)
+        events_t = np.array(events['t'])
     elif args.dataset_name == "eds":
         # Load timestamps into numpy array to speed-up loop
         events_t = np.array(events['t'], dtype=np.int64)
@@ -53,13 +55,16 @@ def predict_keypoints(args, config, ts_shape, model, events, poses, start_time, 
             model(example)
         print("Done. Starting evaluation with profiling.")
 
-        for pose in tqdm(poses):
+        for idx, pose in enumerate(tqdm(poses)):
             prev_event_idx = current_event_idx
 
             # Feed events in batches
             if args.dataset_name == "ecd":
-                current_event_idx = torch.argmax(torch.clamp(events[:, 0], max=pose[0]))
-                event_batch = events[prev_event_idx:current_event_idx]
+                current_event_idx = np.argmax(events_t > pose[0])
+                event_batch = torch.from_numpy(np.vstack([(events_t[prev_event_idx:current_event_idx] - events_t[0]),
+                                                           events['x'][prev_event_idx:current_event_idx],
+                                                           events['y'][prev_event_idx:current_event_idx],
+                                                           events['p'][prev_event_idx:current_event_idx]]).T).to(device)
             elif args.dataset_name == "eds": 
                 current_event_idx = np.argmax(events_t > pose[0] * 1e6)
                 event_batch = torch.from_numpy(np.vstack([(events_t[prev_event_idx:current_event_idx] - events_t[0]) * 1e-6,
@@ -176,6 +181,7 @@ def calculate_pose_estimation_error(pred_list, deg_intervals, max_delta_t, ransa
             gt_rot = R.from_quat(pred_list[matching_step]["gt_rot"]).inv() * R.from_quat(pred_list[step]["gt_rot"])
             abs_gt_rot_deg = np.linalg.norm(gt_rot.as_rotvec(degrees=True))
             gt_rot_list.append(gt_rot)
+            angles.append(abs_gt_rot_deg)
             abs_gt_rot_deg_list.append(abs_gt_rot_deg)
 
             if abs_gt_rot_deg > np.max(deg_intervals):
@@ -267,7 +273,7 @@ def calculate_auc(results, auc_threshold_list):
         last_index = np.searchsorted(results["r_error"], thr)
         y = recall[:last_index] + [recall[last_index-1]]
         x = results["r_error"][:last_index] + [thr]
-        aucs.append(np.trapezoid(y, x) / thr)
+        aucs.append(np.trapz(y, x) / thr)
     print(f"AUCs for {auc_threshold_list}: {aucs}.")
 
     return aucs
@@ -308,7 +314,7 @@ if not args.sequence_names:  # Use default sequences
 if args.dataset_name == "ecd":
     ts_shape = [180, 240]
     pose_file_name = "groundtruth.txt"
-    events_file_name = "events.txt"
+    events_file_name = "events.h5"
     image_timestampes_file_name = "images.txt"
     ransac_threshold = 1.0
 elif args.dataset_name == "eds":
@@ -379,7 +385,7 @@ else:
         model = SuperEventFullRes(config, tracing=args.compile)
     else:
         model = SuperEvent(config, tracing=args.compile)
-    model.load_state_dict(torch.load(args.model, weights_only=True))
+    model.load_state_dict(torch.load(args.model))
     model.to(device)
     model.eval()
     print("Loaded model weights from", args.model)
@@ -440,9 +446,10 @@ for sequence in args.sequence_names:
     else:
         # Get keypoints with 
         if args.dataset_name == "ecd":
-            events = read_csv(os.path.join(sequence_path, events_file_name), header='infer', delimiter=" ", usecols=range(4)).to_numpy()
-            start_time = poses[np.argmax(poses[:, 0] > events[0, 0].item() + np.max(args.model_delta_t)), 0]
-            end_time = min(events[-1, 0].item(), poses[-1, 0])
+            events = h5py.File(os.path.join(sequence_path, events_file_name), 'r')
+            os.path.join(os.path.join(sequence_path, events_file_name))
+            start_time = poses[np.argmax(poses[:, 0] > events['t'][0] + np.max(args.model_delta_t)), 0]
+            end_time = min(events['t'][-1], poses[-1, 0])
         elif args.dataset_name == "eds":
             events = h5py.File(os.path.join(sequence_path, events_file_name), 'r')
             os.path.join(os.path.join(sequence_path, events_file_name))
@@ -469,6 +476,8 @@ aucs = calculate_auc(results, args.auc_thresholds)
 
 improved_ratio = np.count_nonzero(np.array(results["r_error"]) < np.array(results["gt_rot"])) / len(results["gt_rot"])
 print(f"Ratio of improved poses: {improved_ratio}")
-print(f"Average inlier ratio: {np.mean(results["inlier_ratio"])}")
+print(f"Average inlier ratio: {np.mean(results['inlier_ratio'])}")
 print(f"Average inference time of model: {total_model_inference_time / total_model_inference_iterations}")
 print(f"Average runtime time of NMS: {total_nms_time / total_nms_iterations}")
+
+np.savez("/workspace/SuperEvent/angles", angles=angles)
