@@ -12,6 +12,7 @@ import time
 import torch
 from tqdm import tqdm
 import yaml
+import rosbag
 
 from data.util import create_tencode_from_ts
 from data_preparation.util import helpers
@@ -33,11 +34,11 @@ angles = []
 
 def _closest_idx(poses, target_ts):
     # NOTE: returned max time different is 1/1000 * 2 sec
-    idx = np.argmax(poses[:0] > target_ts)
+    idx = np.argmax(poses[:, 0] > target_ts)
     return idx
 
 
-def _interpolate_pose(self, poses, output_file=None):
+def _interpolate_pose(poses, output_file=None):
 
     # 提取时间、位置和四元数
     timestamps = poses[:, 0]
@@ -85,7 +86,7 @@ def _interpolate_pose(self, poses, output_file=None):
             )  # 确保时间戳从原始时间戳开始
             new_timestamps.append(timestamp)
 
-        return np.hstack(new_timestamps, new_positions, new_quaternions)
+        return np.column_stack((new_timestamps, new_positions, new_quaternions))
 
     else:
         # 创建TUM格式的时间戳
@@ -122,11 +123,40 @@ def _interpolate_pose(self, poses, output_file=None):
 def _dump(timestamp_pairs, kpts_pairs, method,dump_dir="/workspace/SuperEvent"):
     np.savez(os.path.join(dump_dir, f"{method}_{start_time}"), timestamp_pairs=timestamp_pairs, kpts_pairs=kpts_pairs)
 
-def _load(file_path):
-    npz_file = np.load(file_path)
-    timestamp_pairs = npz_file['timestamp_pairs']
-    kpst_pairs = npz_file['kpts_pairs']
-    return timestamp_pairs, kpst_pairs
+def _load_dump(dump_path, tartan_base_dir, scene_name):
+    file = np.load(dump_path)
+    pair_names= file['pair_names']
+    mkpts0 = file['mkpts0']
+    mkpts1 = file['mkpts1']
+    timestamps_file = np.load(os.path.join(tartan_base_dir, "datasets", scene_name, "Eazy", "P000", "timestamps.npz"))
+    timestamps = timestamps_file['ts']
+
+    pred_list = []
+    # filter scene_name
+    for idx, pair_name in enumerate(pair_names):
+        parts_0 = pair_names[0].split('/')
+        scene_name_dump = parts_0[-6]
+        idx0 = int(parts_0[-1].split('.')[0])
+
+        parts_1 = pair_names[1].split('/')
+        idx1 = int(parts_1[-1].split('.')[0])
+
+        if scene_name == scene_name_dump:
+            timestamp_pair = [timestamps[idx0], timestamps[idx1]]
+            kpts_pair = np.stack(mkpts0, mkpts1)
+            pred_list.append({"t_pair": timestamp_pair, "kpts_pair": kpts_pair, "matched": []})
+
+    return pred_list
+
+
+def _load_tartan(scene_name, scene_data_dir, tartan_base_dir, raw_bag_dir):
+    pairs_file = np.load(os.path.join(scene_data_dir, "test", scene_name + ".npz"))
+    pairs_idx = pairs_file['pairs']
+    timestamps_file = np.load(os.path.join(tartan_base_dir, "datasets", scene_name, "Easy", "P000", "timestamps.npz"))
+    timestamps = timestamps_file['ts']
+    with rosbag.Bag(os.path.join(raw_bag_dir, scene_name + ".bag"), "r") as bag:
+        init_timestamp = bag.get_start_time()
+    return np.column_stack((timestamps[pairs_idx[:, 0]], timestamps[pairs_idx[:, 1]])), init_timestamp
 
 
 def predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, start_time, end_time, cropped_shape=None, compiled=False):
@@ -166,6 +196,14 @@ def predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, st
 
             kpts_pair = []
             desc_pair = []
+            # Skip if not in experiment time range
+            if min(timestamp_pair) < start_time:
+                print(f"[WARN] not started yet(start: {start_time}, ts: {min(timestamp_pair)}")
+                continue
+            if max(timestamp_pair) > end_time:
+                print(f"[WARN] finished(end: {end_time}, ts: {max(timestamp_pair)})")
+                break
+
             for timestamp in timestamp_pair:
                 # Feed events in batches
                 if args.dataset_name == "ecd":
@@ -188,12 +226,6 @@ def predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, st
                                                                events['p'][prev_event_idx:current_event_idx]]).T).to(device)
                 if len(event_batch) > 0:
                     ts_gen.batch_update(event_batch)
-
-                # Skip if not in experiment time range
-                if timestamp < start_time:
-                    continue
-                if timestamp > end_time:
-                    break
 
                 # Experiment
                 # ----------
@@ -287,19 +319,21 @@ def calculate_pose_estimation_error(pred_list, poses, deg_intervals, max_delta_t
         desc_pair = pair['desc_pair']
         idx0 = _closest_idx(poses, pair_ts[0])
         idx1 = _closest_idx(poses, pair_ts[1])
-        gt_rot = R.from_quat(poses[idx1]).inv() * R.from_quat(poses[idx0])
+        gt_rot = R.from_quat(poses[idx1][4:]).inv() * R.from_quat(poses[idx0][4:])
         abs_gt_rot_deg = np.linalg.norm(gt_rot.as_rotvec(degrees=True))
         # Match
-        if "desc" in pred_list[0].keys():
+        if "desc_pair" in pred_list[0].keys():
             matches = bf.match(desc_pair[0], desc_pair[1])
             matched_kpts = np.array([[kpts_pair[0][m.queryIdx], kpts_pair[1][m.trainIdx]] for m in matches]).astype(np.float32)
         elif "ids" in pred_list[0].keys():
             raise NotImplementedError("IDS is not supported for pose esti error, yet")
-            #  _, idxs_step, idxs_step_dist = np.intersect1d(pred_list[step]["ids"], pred_list[matching_step]["ids"], return_indices=True)
-            #  matched_kpts = np.array([pred_list[step]["kpts"][idxs_step], pred_list[matching_step]["kpts"][idxs_step_dist]]).transpose(1, 0, 2)
+            _, idxs_step, idxs_step_dist = np.intersect1d(pair["ids_pair"][0], pair["ids_pair"][1], return_indices=True)
+            matched_kpts = np.array([kpts_pair[0][idxs_step], kpts_pair[1][idxs_step_dist]]).transpose(1, 0, 2)
 
-            #  if args.visualize:
-                #  matches = [cv2.DMatch(idxs_step[i], idxs_step_dist[i], 0, 0) for i in range(len(matched_kpts))]
+            if args.visualize:
+                matches = [cv2.DMatch(idxs_step[i], idxs_step_dist[i], 0, 0) for i in range(len(matched_kpts))]
+        elif "matched" in pred_list[0].keys():
+            matched_kpts = kpts_pair
         else:
             raise ValueError("Either descriptors or track id must be specified in predictions.")
 
@@ -377,6 +411,10 @@ if __name__ == "__main__":
     # Parse args
     parser = argparse.ArgumentParser()
     parser.add_argument("dataset_path", help="Root directory of dataset")
+    parser.add_argument("scene_data_dir", help="Root directory of scene data npy")
+    parser.add_argument("tartan_base_dir", help="Root directory of tartanair dataset, for timestamp.npz")
+    parser.add_argument("raw_bag_dir", help="Root directory of raw bag dir, for inital timestamp")
+    parser.add_argument("--dump_path", default=None, help="LoFTR dump_paht")
     parser.add_argument("--dataset_name", default="", help="Dataset used for evaluation. Supported datasets are Event Camera Dataset ('ecd') and Event-aided Direct Sparse Odometry ('eds').")
     parser.add_argument("--sequence_names", nargs="*", default=[], help="Names of evaluation sequences")
     parser.add_argument("--config", default="config/super_event.yaml", help="Parameter configuration.")
@@ -498,6 +536,7 @@ if __name__ == "__main__":
         sequence_path = os.path.join(args.dataset_path, sequence)
         poses = np.genfromtxt(os.path.join(sequence_path, pose_file_name))
         poses = _interpolate_pose(poses)
+        timestamp_pairs, init_timestamp = _load_tartan(sequence, args.scene_data_dir, args.tartan_base_dir, args.raw_bag_dir)
         print(f"Loaded poses for sequence {sequence}.")
 
         if args.kpts_dir:
@@ -545,15 +584,21 @@ if __name__ == "__main__":
                 events = h5py.File(os.path.join(sequence_path, events_file_name), 'r')
                 start_time = poses[np.argmax(poses[:, 0] > events['t'][0] + np.max(args.model_delta_t)), 0]
                 end_time = min(events['t'][-1], poses[-1, 0])
+
+                if abs(timestamp_pairs[0, 0] - start_time) > abs(timestamp_pairs[0, 0] - init_timestamp - start_time):
+                    timestamp_pairs -= init_timestamp
             elif args.dataset_name == "eds":
                 events = h5py.File(os.path.join(sequence_path, events_file_name), 'r')
                 os.path.join(os.path.join(sequence_path, events_file_name))
                 start_time = poses[np.argmax(poses[:, 0] > events['t'][0] * 1e-6 + np.max(args.model_delta_t)), 0]
                 end_time = min(events['t'][-1] * 1e-6, poses[-1, 0])
             print(f"Loaded events for sequence {sequence}.")
-            pred_list, ts_vis_list, model_inference_time, model_inference_iterations, nms_time, nms_iterations = \
-                predict_keypoints(args, config, ts_shape, model, events, poses, start_time, end_time, 
-                                  cropped_shape=cropped_shape, compiled=args.compile)
+            if args.dump_path is None:
+                pred_list, ts_vis_list, model_inference_time, model_inference_iterations, nms_time, nms_iterations = \
+                    predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, start_time, end_time, 
+                                      cropped_shape=cropped_shape, compiled=args.compile)
+            else:
+                pred_list = _load_dump(args.dump_path, args.tartan_base_dir, sequence)
 
             total_model_inference_time += model_inference_time
             total_model_inference_iterations += model_inference_iterations
