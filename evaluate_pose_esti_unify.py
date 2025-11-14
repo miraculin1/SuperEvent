@@ -124,27 +124,29 @@ def _dump(timestamp_pairs, kpts_pairs, method,dump_dir="/workspace/SuperEvent"):
     np.savez(os.path.join(dump_dir, f"{method}_{start_time}"), timestamp_pairs=timestamp_pairs, kpts_pairs=kpts_pairs)
 
 def _load_dump(dump_path, tartan_base_dir, scene_name):
-    file = np.load(dump_path)
-    pair_names= file['pair_names']
-    mkpts0 = file['mkpts0']
-    mkpts1 = file['mkpts1']
-    timestamps_file = np.load(os.path.join(tartan_base_dir, "datasets", scene_name, "Eazy", "P000", "timestamps.npz"))
+    file = np.load(dump_path, allow_pickle=True)
+    pair_names= [item['pair_names'] for item in file]
+    mkpts0 = [item['mkpts0_f'] for item in file]
+    mkpts1 = [item['mkpts1_f'] for item in file]
+    timestamps_file = np.load(os.path.join(tartan_base_dir, "datasets", scene_name, "Easy", "P000", "timestamps.npz"))
     timestamps = timestamps_file['ts']
 
     pred_list = []
     # filter scene_name
     for idx, pair_name in enumerate(pair_names):
-        parts_0 = pair_names[0].split('/')
+        parts_0 = pair_name[0].split('/')
         scene_name_dump = parts_0[-6]
         idx0 = int(parts_0[-1].split('.')[0])
 
-        parts_1 = pair_names[1].split('/')
+        parts_1 = pair_name[1].split('/')
         idx1 = int(parts_1[-1].split('.')[0])
 
         if scene_name == scene_name_dump:
             timestamp_pair = [timestamps[idx0], timestamps[idx1]]
-            kpts_pair = np.stack(mkpts0, mkpts1)
+            kpts_pair = np.stack((mkpts0[idx], mkpts1[idx]), axis=1)
+            kpts_pair = np.roll(kpts_pair, 1, axis=-1)
             pred_list.append({"t_pair": timestamp_pair, "kpts_pair": kpts_pair, "matched": []})
+
 
     return pred_list
 
@@ -217,8 +219,7 @@ def predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, st
                                                                events['y'][prev_event_idx:current_event_idx],
                                                                events['p'][prev_event_idx:current_event_idx]]).T).to(device)
                 elif args.dataset_name == "eds": 
-                    # BUG: prev_event_idx is not defined yet
-                    raise NotImplementedError("prev_event_idx is not defined")
+                    prev_event_idx = np.argmax(events_t > (timestamp - 0.0068) * 1e6)
                     current_event_idx = np.argmax(events_t > timestamp * 1e6)
                     event_batch = torch.from_numpy(np.vstack([(events_t[prev_event_idx:current_event_idx] - events_t[0]) * 1e-6,
                                                                events['x'][prev_event_idx:current_event_idx],
@@ -316,13 +317,14 @@ def calculate_pose_estimation_error(pred_list, poses, deg_intervals, max_delta_t
     for pair in tqdm(pred_list):
         pair_ts = pair['t_pair']
         kpts_pair = pair['kpts_pair']
-        desc_pair = pair['desc_pair']
         idx0 = _closest_idx(poses, pair_ts[0])
         idx1 = _closest_idx(poses, pair_ts[1])
         gt_rot = R.from_quat(poses[idx1][4:]).inv() * R.from_quat(poses[idx0][4:])
         abs_gt_rot_deg = np.linalg.norm(gt_rot.as_rotvec(degrees=True))
+        angles.append(abs_gt_rot_deg)
         # Match
         if "desc_pair" in pred_list[0].keys():
+            desc_pair = pair['desc_pair']
             matches = bf.match(desc_pair[0], desc_pair[1])
             matched_kpts = np.array([[kpts_pair[0][m.queryIdx], kpts_pair[1][m.trainIdx]] for m in matches]).astype(np.float32)
         elif "ids" in pred_list[0].keys():
@@ -599,6 +601,7 @@ if __name__ == "__main__":
                                       cropped_shape=cropped_shape, compiled=args.compile)
             else:
                 pred_list = _load_dump(args.dump_path, args.tartan_base_dir, sequence)
+                model_inference_time, model_inference_iterations, nms_time, nms_iterations = 0, 0, 0, 0
 
             total_model_inference_time += model_inference_time
             total_model_inference_iterations += model_inference_iterations
@@ -619,4 +622,4 @@ if __name__ == "__main__":
     print(f"Average inlier ratio: {np.mean(results['inlier_ratio'])}")
     print(f"Average inference time of model: {total_model_inference_time / total_model_inference_iterations}")
     print(f"Average runtime time of NMS: {total_nms_time / total_nms_iterations}")
-    np.save("/workspace/SuperEvent/angles.npz",  angles)
+    np.savez("/workspace/SuperEvent/angles", angles=angles)
