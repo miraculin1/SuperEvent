@@ -162,7 +162,7 @@ def _load_tartan(scene_name, scene_data_dir, tartan_base_dir, raw_bag_dir):
 
 
 def predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, start_time, end_time, cropped_shape=None, compiled=False):
-    if cropped_shape == None:
+    if cropped_shape is None:
         cropped_shape = ts_shape
     settings = {"shape": ts_shape, "delta_t": args.model_delta_t}
     ts_gen = TsGenerator(settings=settings, device=device)
@@ -218,7 +218,7 @@ def predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, st
                                                                events['x'][prev_event_idx:current_event_idx],
                                                                events['y'][prev_event_idx:current_event_idx],
                                                                events['p'][prev_event_idx:current_event_idx]]).T).to(device)
-                elif args.dataset_name == "eds": 
+                elif args.dataset_name == "eds":
                     prev_event_idx = np.argmax(events_t > (timestamp - 0.0068) * 1e6)
                     current_event_idx = np.argmax(events_t > timestamp * 1e6)
                     event_batch = torch.from_numpy(np.vstack([(events_t[prev_event_idx:current_event_idx] - events_t[0]) * 1e-6,
@@ -307,7 +307,6 @@ def process_tracked_keypoints(kpts, num_keypoints_per_step, poses, start_time, e
         # Save keypoints and descriptors in list
         pred_list.append({"t": pose[0], "kpts": np.stack([kpts_step[:, 3], kpts_step[:, 2]], axis=1),  # Keypoints are transposed
                           "ids": kpts_step[:, 0], "gt_t": pose[1:4], "gt_rot": pose[4:8]})
-        
     return pred_list
 
 def calculate_pose_estimation_error(pred_list, poses, deg_intervals, max_delta_t, ransac_threshold=3.0):
@@ -342,7 +341,7 @@ def calculate_pose_estimation_error(pred_list, poses, deg_intervals, max_delta_t
         # Estimate pose
         matched_kpts = np.roll(matched_kpts, 1, axis=-1)  # Prediction is (row, column) instead of (x, y)
         try:
-            num_inliers, E, est_R, est_t, ransac_mask = cv2.recoverPose(points1=matched_kpts[:, 0].astype(np.float64), points2=matched_kpts[:, 1].astype(np.float64), 
+            num_inliers, E, est_R, est_t, ransac_mask = cv2.recoverPose(points1=matched_kpts[:, 0].astype(np.float64), points2=matched_kpts[:, 1].astype(np.float64),
                                                                         cameraMatrix1=camera_matrix, cameraMatrix2=camera_matrix,
                                                                         distCoeffs1=distortion_coeffs, distCoeffs2=distortion_coeffs,
                                                                         method=cv2.RANSAC, threshold=ransac_threshold)
@@ -547,10 +546,10 @@ if __name__ == "__main__":
                 first_event_time = event_t[0] * 1e-6
                 last_event_time = event_t[-1] * 1e-6 - first_event_time
                 poses[:, 0] -= first_event_time
-            else: 
+            else:
                 # Avoid loading .txt, none of the approaches failed for this dataset
                 last_event_time = np.inf
-            
+
             baseline_name = os.path.basename(os.path.normpath(args.kpts_dir))
             if baseline_name == "RATE":
                 distortion_coeffs = np.zeros(4)  # Haste (tracker in RATE) performs undistortion
@@ -559,12 +558,12 @@ if __name__ == "__main__":
             elif baseline_name == "LLAK":
                 keypoints_path = os.path.join(args.kpts_dir, "tracks_" + sequence + ".csv")
                 kpts = np.genfromtxt(keypoints_path, delimiter=',', skip_header=1)
-                
+
                 # Match format of RATE (id, t, x, y)
                 kpts = np.vstack([kpts[:, 3], kpts[:, 2], kpts[:, 0], kpts[:, 1]]).T
                 kpts[:, 1] *= 1e-6
             print(f"Loaded tracks of {np.max(kpts[:, 0])} keypoints from {keypoints_path}.")
-            
+
             start_time = max(poses[0, 0], kpts[np.argmax(kpts[:, 0] >= args.num_kpts_per_step), 1])
             end_time = min(poses[-1, 0], last_event_time)
             if args.num_kpts_per_step < 0:
@@ -578,7 +577,7 @@ if __name__ == "__main__":
             if args.visualize:
                 ts_vis_list = len(pred_list) * [np.zeros(ts_shape, dtype=np.uint8)]
         else:
-            # Get keypoints with 
+            # Get keypoints with
             if args.dataset_name == "ecd":
                 #  events = read_csv(os.path.join(sequence_path, events_file_name), header='infer', delimiter=" ", usecols=range(4)).to_numpy()
                 #  start_time = poses[np.argmax(poses[:, 0] > events[0, 0].item() + np.max(args.model_delta_t)), 0]
@@ -597,7 +596,7 @@ if __name__ == "__main__":
             print(f"Loaded events for sequence {sequence}.")
             if args.dump_path is None:
                 pred_list, ts_vis_list, model_inference_time, model_inference_iterations, nms_time, nms_iterations = \
-                    predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, start_time, end_time, 
+                    predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, start_time, end_time,
                                       cropped_shape=cropped_shape, compiled=args.compile)
             else:
                 pred_list = _load_dump(args.dump_path, args.tartan_base_dir, sequence)
