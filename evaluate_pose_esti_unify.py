@@ -33,9 +33,8 @@ angles = []
 
 
 def _closest_idx(poses, target_ts):
-    # NOTE: returned max time different is 1/1000 * 2 sec
-    idx = np.argmax(poses[:, 0] > target_ts)
-    return idx
+    idx = int(np.searchsorted(poses[:, 0], target_ts, side="left"))
+    return min(max(idx, 0), len(poses) - 1)
 
 
 def _interpolate_pose(poses, output_file=None):
@@ -123,42 +122,190 @@ def _interpolate_pose(poses, output_file=None):
 def _dump(timestamp_pairs, kpts_pairs, method,dump_dir="/workspace/SuperEvent"):
     np.savez(os.path.join(dump_dir, f"{method}_{start_time}"), timestamp_pairs=timestamp_pairs, kpts_pairs=kpts_pairs)
 
+def _normalize_pair_meta(meta):
+    meta = np.asarray(meta)
+    if meta.ndim == 1:
+        return np.stack([meta, meta], axis=1)
+    if meta.ndim == 2 and meta.shape[1] == 2:
+        return meta
+    raise ValueError(f"Unsupported pair meta shape: {meta.shape}")
+
+
+def _parse_pair_name(pair_name):
+    parts = os.path.normpath(pair_name).split(os.sep)
+    scene_name = parts[-6]
+    diff_name = parts[-5]
+    seq_id = int(parts[-4].replace("P", ""))
+    frame_idx = int(os.path.splitext(parts[-1])[0])
+    return scene_name, diff_name, seq_id, frame_idx
+
+
+def _load_calibration(calib_path):
+    calib = np.genfromtxt(calib_path)
+    calib = np.atleast_1d(calib).astype(np.float64)
+    if calib.shape[0] == 4:
+        calib = np.concatenate([calib, np.zeros(4, dtype=np.float64)])
+    print(f"Loaded calibration from {calib_path}.")
+    return helpers.get_camera_matrix_and_distortion_coeffs(calib)
+
+
+def _resolve_calibration_path(dataset_path, tartan_base_dir, user_calib_path=""):
+    if user_calib_path:
+        if not os.path.exists(user_calib_path):
+            raise FileNotFoundError(f"Calibration file not found: {user_calib_path}")
+        return user_calib_path
+
+    candidates = [
+        os.path.join(dataset_path, "calib.txt"),
+        os.path.join(dataset_path, "intrinsic.txt"),
+        os.path.join(os.path.dirname(os.path.normpath(dataset_path)), "calib.txt"),
+        os.path.join(os.path.dirname(os.path.normpath(dataset_path)), "intrinsic.txt"),
+        os.path.join(tartan_base_dir, "calib.txt"),
+        os.path.join(tartan_base_dir, "intrinsic.txt"),
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    raise FileNotFoundError(
+        "Could not find camera calibration. Tried: " + ", ".join(candidates)
+    )
+
+
+def _scene_npz_path(scene_data_dir, scene_name):
+    return os.path.join(scene_data_dir, "test", scene_name + ".npz")
+
+
+def _seq_dir(tartan_base_dir, scene_name, diff_name, seq_id):
+    return os.path.join(tartan_base_dir, "datasets", scene_name, diff_name, f"P{seq_id:03d}")
+
+
+def _load_scene_pair_meta(scene_name, scene_data_dir):
+    pairs_file = np.load(_scene_npz_path(scene_data_dir, scene_name))
+    pairs_idx = pairs_file["pairs"]
+    seq_ids = _normalize_pair_meta(pairs_file["seq_ids"])
+    if "diffs" in pairs_file:
+        diffs = _normalize_pair_meta(pairs_file["diffs"])
+    else:
+        diffs = np.zeros_like(seq_ids)
+    return pairs_idx, seq_ids, diffs
+
+
 def _load_dump(dump_path, tartan_base_dir, scene_name):
     file = np.load(dump_path, allow_pickle=True)
-    pair_names= [item['pair_names'] for item in file]
-    mkpts0 = [item['mkpts0_f'] for item in file]
-    mkpts1 = [item['mkpts1_f'] for item in file]
-    timestamps_file = np.load(os.path.join(tartan_base_dir, "datasets", scene_name, "Easy", "P000", "timestamps.npz"))
-    timestamps = timestamps_file['ts']
-
+    timestamps_cache = {}
     pred_list = []
-    # filter scene_name
-    for idx, pair_name in enumerate(pair_names):
-        parts_0 = pair_name[0].split('/')
-        scene_name_dump = parts_0[-6]
-        idx0 = int(parts_0[-1].split('.')[0])
 
-        parts_1 = pair_name[1].split('/')
-        idx1 = int(parts_1[-1].split('.')[0])
+    for item in file:
+        scene_name_0, diff_name_0, seq_id_0, idx0 = _parse_pair_name(item["pair_names"][0])
+        scene_name_1, diff_name_1, seq_id_1, idx1 = _parse_pair_name(item["pair_names"][1])
 
-        if scene_name == scene_name_dump:
-            timestamp_pair = [timestamps[idx0], timestamps[idx1]]
-            kpts_pair = np.stack((mkpts0[idx], mkpts1[idx]), axis=1)
-            kpts_pair = np.roll(kpts_pair, 1, axis=-1)
-            pred_list.append({"t_pair": timestamp_pair, "kpts_pair": kpts_pair, "matched": []})
+        if scene_name != scene_name_0 or scene_name != scene_name_1:
+            continue
 
+        key0 = (scene_name_0, diff_name_0, seq_id_0)
+        key1 = (scene_name_1, diff_name_1, seq_id_1)
+        if key0 not in timestamps_cache:
+            timestamps_cache[key0] = np.load(
+                os.path.join(_seq_dir(tartan_base_dir, scene_name_0, diff_name_0, seq_id_0), "timestamps.npz")
+            )["ts"]
+        if key1 not in timestamps_cache:
+            timestamps_cache[key1] = np.load(
+                os.path.join(_seq_dir(tartan_base_dir, scene_name_1, diff_name_1, seq_id_1), "timestamps.npz")
+            )["ts"]
+
+        timestamp_pair = [timestamps_cache[key0][idx0], timestamps_cache[key1][idx1]]
+        kpts_pair = np.stack((item["mkpts0_f"], item["mkpts1_f"]), axis=1)
+        kpts_pair = np.roll(kpts_pair, 1, axis=-1)
+        pred_list.append({
+            "t_pair": timestamp_pair,
+            "kpts_pair": kpts_pair,
+            "matched": [],
+            "seq_ids": np.array([seq_id_0, seq_id_1], dtype=np.int32),
+        })
 
     return pred_list
 
 
 def _load_tartan(scene_name, scene_data_dir, tartan_base_dir, raw_bag_dir):
-    pairs_file = np.load(os.path.join(scene_data_dir, "test", scene_name + ".npz"))
-    pairs_idx = pairs_file['pairs']
-    timestamps_file = np.load(os.path.join(tartan_base_dir, "datasets", scene_name, "Easy", "P000", "timestamps.npz"))
-    timestamps = timestamps_file['ts']
-    with rosbag.Bag(os.path.join(raw_bag_dir, scene_name + ".bag"), "r") as bag:
-        init_timestamp = bag.get_start_time()
-    return np.column_stack((timestamps[pairs_idx[:, 0]], timestamps[pairs_idx[:, 1]])), init_timestamp
+    pairs_idx, seq_ids, diffs = _load_scene_pair_meta(scene_name, scene_data_dir)
+    timestamp_pairs = np.zeros((len(pairs_idx), 2), dtype=np.float64)
+    timestamps_cache = {}
+
+    for row_idx, pair in enumerate(pairs_idx):
+        for endpoint in [0, 1]:
+            seq_id = int(seq_ids[row_idx, endpoint])
+            diff_name = "Easy" if int(diffs[row_idx, endpoint]) == 0 else "Hard"
+            cache_key = (scene_name, diff_name, seq_id)
+            if cache_key not in timestamps_cache:
+                timestamps_cache[cache_key] = np.load(
+                    os.path.join(_seq_dir(tartan_base_dir, scene_name, diff_name, seq_id), "timestamps.npz")
+                )["ts"]
+            timestamp_pairs[row_idx, endpoint] = timestamps_cache[cache_key][pair[endpoint]]
+
+    init_timestamp = 0.0
+    scene_bag_path = os.path.join(raw_bag_dir, scene_name + ".bag")
+    if os.path.exists(scene_bag_path):
+        with rosbag.Bag(scene_bag_path, "r") as bag:
+            init_timestamp = bag.get_start_time()
+    return timestamp_pairs, init_timestamp
+
+
+def _load_niu_scene_gt(scene_name, scene_data_dir, tartan_base_dir, raw_bag_dir):
+    _, seq_ids, _ = _load_scene_pair_meta(scene_name, scene_data_dir)
+    seq_gt = {}
+    for seq_id in sorted(set(seq_ids.reshape(-1).astype(int).tolist())):
+        seq_path = _seq_dir(tartan_base_dir, scene_name, "Easy", seq_id)
+        traj_name_path = os.path.join(seq_path, "traj_name.txt")
+        with open(traj_name_path, "r") as f:
+            traj_name = f.read().strip()
+
+        gt_path = os.path.join(raw_bag_dir, "gt", os.path.splitext(traj_name)[0] + ".tum")
+        poses = np.genfromtxt(gt_path)
+        poses = np.atleast_2d(poses)
+        poses = _interpolate_pose(poses)
+
+        timestamps = np.load(os.path.join(seq_path, "timestamps.npz"))["ts"].astype(np.float64)
+        bag_path = os.path.join(raw_bag_dir, traj_name)
+        if os.path.exists(bag_path):
+            with rosbag.Bag(bag_path, "r") as bag:
+                bag_start_time = bag.get_start_time()
+            if not (poses[0, 0] <= timestamps[0] <= poses[-1, 0]):
+                shifted_ts0 = timestamps[0] + bag_start_time
+                if poses[0, 0] <= shifted_ts0 <= poses[-1, 0]:
+                    timestamps = timestamps + bag_start_time
+
+        seq_gt[seq_id] = {
+            "poses": poses,
+            "timestamps": timestamps,
+            "traj_name": traj_name,
+        }
+    return seq_gt
+
+
+def _load_niu(scene_name, scene_data_dir, tartan_base_dir, raw_bag_dir):
+    pairs_idx, seq_ids, _ = _load_scene_pair_meta(scene_name, scene_data_dir)
+    seq_gt = _load_niu_scene_gt(scene_name, scene_data_dir, tartan_base_dir, raw_bag_dir)
+
+    timestamp_pairs = np.zeros((len(pairs_idx), 2), dtype=np.float64)
+    for row_idx, pair in enumerate(pairs_idx):
+        for endpoint in [0, 1]:
+            seq_id = int(seq_ids[row_idx, endpoint])
+            frame_idx = int(pair[endpoint])
+            seq_timestamps = seq_gt[seq_id]["timestamps"]
+            if frame_idx >= len(seq_timestamps):
+                raise IndexError(
+                    f"Frame index {frame_idx} out of range for {scene_name}/P{seq_id:03d} "
+                    f"(len={len(seq_timestamps)})"
+                )
+            timestamp_pairs[row_idx, endpoint] = seq_timestamps[frame_idx]
+
+    poses = np.concatenate([entry["poses"] for entry in seq_gt.values()], axis=0)
+    poses = poses[np.argsort(poses[:, 0])]
+    unique_timestamps, unique_indices = np.unique(poses[:, 0], return_index=True)
+    del unique_timestamps  # only used to compute unique indices
+    poses = poses[np.sort(unique_indices)]
+
+    return poses, timestamp_pairs
 
 
 def predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, start_time, end_time, cropped_shape=None, compiled=False):
@@ -170,7 +317,7 @@ def predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, st
     if args.dataset_name == "ecd":
         #  events = torch.from_numpy(events).to(device)
         events_t = np.array(events['t'])
-    elif args.dataset_name == "eds":
+    elif args.dataset_name in ["eds", "niu"]:
         # Load timestamps into numpy array to speed-up loop
         events_t = np.array(events['t'], dtype=np.int64)
 
@@ -218,7 +365,7 @@ def predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, st
                                                                events['x'][prev_event_idx:current_event_idx],
                                                                events['y'][prev_event_idx:current_event_idx],
                                                                events['p'][prev_event_idx:current_event_idx]]).T).to(device)
-                elif args.dataset_name == "eds":
+                elif args.dataset_name in ["eds", "niu"]:
                     prev_event_idx = np.argmax(events_t > (timestamp - 0.0068) * 1e6)
                     current_event_idx = np.argmax(events_t > timestamp * 1e6)
                     event_batch = torch.from_numpy(np.vstack([(events_t[prev_event_idx:current_event_idx] - events_t[0]) * 1e-6,
@@ -416,13 +563,14 @@ if __name__ == "__main__":
     parser.add_argument("tartan_base_dir", help="Root directory of tartanair dataset, for timestamp.npz")
     parser.add_argument("raw_bag_dir", help="Root directory of raw bag dir, for inital timestamp")
     parser.add_argument("--dump_path", default=None, help="LoFTR dump_paht")
-    parser.add_argument("--dataset_name", default="", help="Dataset used for evaluation. Supported datasets are Event Camera Dataset ('ecd') and Event-aided Direct Sparse Odometry ('eds').")
+    parser.add_argument("--dataset_name", default="", help="Dataset used for evaluation. Supported datasets are Event Camera Dataset ('ecd'), Event-aided Direct Sparse Odometry ('eds'), and NIU tartan-format data ('niu').")
     parser.add_argument("--sequence_names", nargs="*", default=[], help="Names of evaluation sequences")
     parser.add_argument("--config", default="config/super_event.yaml", help="Parameter configuration.")
+    parser.add_argument("--calib_path", default="", help="Camera calibration path. If empty, auto-detect from dataset/tartan roots.")
     parser.add_argument("--model", default="", help="Model weights to be evaluated. If not specified, the most recent weights in saved_models/ are used.")
     parser.add_argument("--model_delta_t", nargs="*", default=[0.001, 0.003, 0.01, 0.03, 0.1], type=float, help="Time delta of time surfaces")
     parser.add_argument("--max_eval_delta_t", nargs="*", default=2.0, type=float, help="List of durations between testing the repeatability")
-    parser.add_argument("--auc_thresholds",  nargs="*", default=[5.0, 10.0, 20.0], help="Thresholds for AUC evaluation.")
+    parser.add_argument("--auc_thresholds",  nargs="*", default=[5.0, 10.0, 20.0], type=float, help="Thresholds for AUC evaluation.")
     parser.add_argument('--visualize', default=False, action=argparse.BooleanOptionalAction, help="Visualize matches, only for debugging")
     parser.add_argument("--kpts_dir", default="", help="Directory where keypoints are loaded from. If not specified (default), SuperEvent will predict the keypoints.")
     parser.add_argument("--num_kpts_per_step", default=-1, help="Number of keypoints tracked in parallel. Only used when 'kpts_dir' is specified. -1 to infer (default).")
@@ -433,7 +581,7 @@ if __name__ == "__main__":
         args.dataset_name = os.path.basename(os.path.normpath(args.dataset_path))
         print(f"Evaluating on dataset {args.dataset_name}.")
 
-    supported_datasets = ["ecd", "eds"]
+    supported_datasets = ["ecd", "eds", "niu"]
     assert args.dataset_name in supported_datasets, f"Datset {args.dataset_name} not supported. Please use one of {supported_datasets}."
 
     if not args.sequence_names:  # Use default sequences
@@ -441,6 +589,11 @@ if __name__ == "__main__":
             args.sequence_names = ["boxes_6dof", "boxes_rotation", "poster_6dof", "poster_rotation", "shapes_6dof", "shapes_rotation"]
         elif args.dataset_name == "eds":
             args.sequence_names = ["peanuts_dark", "peanuts_light", "rocket_earth_light", "rocket_earth_dark", "ziggy_and_fuzz", "ziggy_and_fuzz_hdr", "peanuts_running", "all_characters"]
+        elif args.dataset_name == "niu":
+            args.sequence_names = [os.path.splitext(os.path.basename(path))[0]
+                                   for path in sorted(glob(os.path.join(args.scene_data_dir, "test", "*.npz")))]
+            if not args.sequence_names:
+                raise ValueError(f"No .npz scene files found in {os.path.join(args.scene_data_dir, 'test')}")
 
     if args.dataset_name == "ecd":
         ts_shape = [180, 240]
@@ -448,7 +601,7 @@ if __name__ == "__main__":
         events_file_name = "events.h5"
         image_timestampes_file_name = "images.txt"
         ransac_threshold = 1.0
-    elif args.dataset_name == "eds":
+    elif args.dataset_name in ["eds", "niu"]:
         ts_shape = [480, 640]
         pose_file_name = "stamped_groundtruth.txt"
         events_file_name = "events.h5"
@@ -463,7 +616,7 @@ if __name__ == "__main__":
 
     if args.kpts_dir:
         experiment_name = "pose_estimation_" + args.dataset_name + "_" + os.path.basename(os.path.normpath(args.kpts_dir)) + "_at_time_" + time.strftime("%Y%m%d-%H%M%S")
-    else:
+    elif args.dump_path is None:
         experiment_name = "pose_estimation_" + args.dataset_name + "_" + os.path.splitext(os.path.basename(args.model))[0] + "_at_time_" + time.strftime("%Y%m%d-%H%M%S")
         device = (
             "cuda"
@@ -524,20 +677,25 @@ if __name__ == "__main__":
         if args.compile:
             model = torch.compile(model.to(torch.float16), backend="inductor", mode="max-autotune")
             print("Compiled model")
+    else:
+        experiment_name = "pose_estimation_" + args.dataset_name + "_dump_eval_at_time_" + time.strftime("%Y%m%d-%H%M%S")
+        print(f"Using dump predictions from {args.dump_path}")
 
-    calib_path = os.path.join(args.dataset_path, "calib.txt")
-    calib = np.genfromtxt(calib_path)
-    print(f"Loaded calibration from {calib_path}.")
-    camera_matrix, distortion_coeffs = helpers.get_camera_matrix_and_distortion_coeffs(calib)
+    calib_path = _resolve_calibration_path(args.dataset_path, args.tartan_base_dir, args.calib_path)
+    camera_matrix, distortion_coeffs = _load_calibration(calib_path)
 
     results = {"r_error": [], "inlier_ratio": [], "gt_rot": [], "dt": []}
     deg_intervals = np.array(range(0, 45, 1)) + 1
     for sequence in args.sequence_names:
         # Load sequence data
         sequence_path = os.path.join(args.dataset_path, sequence)
-        poses = np.genfromtxt(os.path.join(sequence_path, pose_file_name))
-        poses = _interpolate_pose(poses)
-        timestamp_pairs, init_timestamp = _load_tartan(sequence, args.scene_data_dir, args.tartan_base_dir, args.raw_bag_dir)
+        if args.dataset_name == "niu":
+            poses, timestamp_pairs = _load_niu(sequence, args.scene_data_dir, args.tartan_base_dir, args.raw_bag_dir)
+            init_timestamp = 0.0
+        else:
+            poses = np.genfromtxt(os.path.join(sequence_path, pose_file_name))
+            poses = _interpolate_pose(poses)
+            timestamp_pairs, init_timestamp = _load_tartan(sequence, args.scene_data_dir, args.tartan_base_dir, args.raw_bag_dir)
         print(f"Loaded poses for sequence {sequence}.")
 
         if args.kpts_dir:
@@ -578,23 +736,23 @@ if __name__ == "__main__":
                 ts_vis_list = len(pred_list) * [np.zeros(ts_shape, dtype=np.uint8)]
         else:
             # Get keypoints with
-            if args.dataset_name == "ecd":
-                #  events = read_csv(os.path.join(sequence_path, events_file_name), header='infer', delimiter=" ", usecols=range(4)).to_numpy()
-                #  start_time = poses[np.argmax(poses[:, 0] > events[0, 0].item() + np.max(args.model_delta_t)), 0]
-                #  end_time = min(events[-1, 0].item(), poses[-1, 0])
-                events = h5py.File(os.path.join(sequence_path, events_file_name), 'r')
-                start_time = poses[np.argmax(poses[:, 0] > events['t'][0] + np.max(args.model_delta_t)), 0]
-                end_time = min(events['t'][-1], poses[-1, 0])
-
-                if abs(timestamp_pairs[0, 0] - start_time) > abs(timestamp_pairs[0, 0] - init_timestamp - start_time):
-                    timestamp_pairs -= init_timestamp
-            elif args.dataset_name == "eds":
-                events = h5py.File(os.path.join(sequence_path, events_file_name), 'r')
-                os.path.join(os.path.join(sequence_path, events_file_name))
-                start_time = poses[np.argmax(poses[:, 0] > events['t'][0] * 1e-6 + np.max(args.model_delta_t)), 0]
-                end_time = min(events['t'][-1] * 1e-6, poses[-1, 0])
-            print(f"Loaded events for sequence {sequence}.")
             if args.dump_path is None:
+                if args.dataset_name == "ecd":
+                    #  events = read_csv(os.path.join(sequence_path, events_file_name), header='infer', delimiter=" ", usecols=range(4)).to_numpy()
+                    #  start_time = poses[np.argmax(poses[:, 0] > events[0, 0].item() + np.max(args.model_delta_t)), 0]
+                    #  end_time = min(events[-1, 0].item(), poses[-1, 0])
+                    events = h5py.File(os.path.join(sequence_path, events_file_name), 'r')
+                    start_time = poses[np.argmax(poses[:, 0] > events['t'][0] + np.max(args.model_delta_t)), 0]
+                    end_time = min(events['t'][-1], poses[-1, 0])
+
+                    if abs(timestamp_pairs[0, 0] - start_time) > abs(timestamp_pairs[0, 0] - init_timestamp - start_time):
+                        timestamp_pairs -= init_timestamp
+                elif args.dataset_name in ["eds", "niu"]:
+                    events = h5py.File(os.path.join(sequence_path, events_file_name), 'r')
+                    os.path.join(os.path.join(sequence_path, events_file_name))
+                    start_time = poses[np.argmax(poses[:, 0] > events['t'][0] * 1e-6 + np.max(args.model_delta_t)), 0]
+                    end_time = min(events['t'][-1] * 1e-6, poses[-1, 0])
+                print(f"Loaded events for sequence {sequence}.")
                 pred_list, ts_vis_list, model_inference_time, model_inference_iterations, nms_time, nms_iterations = \
                     predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, start_time, end_time,
                                       cropped_shape=cropped_shape, compiled=args.compile)
@@ -617,8 +775,10 @@ if __name__ == "__main__":
     aucs = calculate_auc(results, args.auc_thresholds)
 
     improved_ratio = np.count_nonzero(np.array(results["r_error"]) < np.array(results["gt_rot"])) / len(results["gt_rot"])
+    avg_model_time = total_model_inference_time / total_model_inference_iterations if total_model_inference_iterations > 0 else np.nan
+    avg_nms_time = total_nms_time / total_nms_iterations if total_nms_iterations > 0 else np.nan
     print(f"Ratio of improved poses: {improved_ratio}")
     print(f"Average inlier ratio: {np.mean(results['inlier_ratio'])}")
-    print(f"Average inference time of model: {total_model_inference_time / total_model_inference_iterations}")
-    print(f"Average runtime time of NMS: {total_nms_time / total_nms_iterations}")
+    print(f"Average inference time of model: {avg_model_time}")
+    print(f"Average runtime time of NMS: {avg_nms_time}")
     np.savez("/workspace/SuperEvent/angles", angles=angles)
