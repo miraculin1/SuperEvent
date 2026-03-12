@@ -21,17 +21,34 @@ from ts_generation.generate_ts import TsGenerator
 from util import visualization
 from util.eval_utils import fix_seed
 
+def get_next_h5_event_idx(t_ds, prev_event_idx, target_time, include_events_equal_pose, chunk_size=2_000_000):
+    current_event_idx = prev_event_idx
+    num_events = len(t_ds)
+    while current_event_idx < num_events:
+        next_idx = min(current_event_idx + chunk_size, num_events)
+        t_chunk = t_ds[current_event_idx:next_idx]
+        if include_events_equal_pose:
+            condition = t_chunk > target_time
+        else:
+            condition = t_chunk >= target_time
+        if np.any(condition):
+            return current_event_idx + int(np.argmax(condition))
+        current_event_idx = next_idx
+    return num_events
+
 def predict_keypoints(args, config, ts_shape, model, events, poses, start_time, end_time, cropped_shape=None, compiled=False):
     if cropped_shape == None:
         cropped_shape = ts_shape
     settings = {"shape": ts_shape, "delta_t": args.model_delta_t}
     ts_gen = TsGenerator(settings=settings, device=device)
 
-    if args.dataset_name == "ecd":
-        events = torch.from_numpy(events).to(device)
-    elif args.dataset_name == "eds":
-        # Load timestamps into numpy array to speed-up loop
-        events_t = np.array(events['t'], dtype=np.int64)
+    is_h5_events = isinstance(events, h5py.File)
+    if is_h5_events:
+        events_t = events["t"]
+        first_event_t = events_t[0]
+    else:
+        events_t = events[:, 0]
+        first_event_t = events_t[0]
 
     print("Starting event loop.")
     current_event_idx = 0
@@ -57,15 +74,43 @@ def predict_keypoints(args, config, ts_shape, model, events, poses, start_time, 
             prev_event_idx = current_event_idx
 
             # Feed events in batches
-            if args.dataset_name == "ecd":
-                current_event_idx = torch.argmax(torch.clamp(events[:, 0], max=pose[0]))
-                event_batch = events[prev_event_idx:current_event_idx]
-            elif args.dataset_name == "eds": 
-                current_event_idx = np.argmax(events_t > pose[0] * 1e6)
-                event_batch = torch.from_numpy(np.vstack([(events_t[prev_event_idx:current_event_idx] - events_t[0]) * 1e-6,
-                                                           events['x'][prev_event_idx:current_event_idx],
-                                                           events['y'][prev_event_idx:current_event_idx],
-                                                           events['p'][prev_event_idx:current_event_idx]]).T).to(device)
+            if args.dataset_family == "ecd":
+                if is_h5_events:
+                    current_event_idx = get_next_h5_event_idx(events_t, prev_event_idx, pose[0], include_events_equal_pose=False)
+                    if current_event_idx > prev_event_idx:
+                        event_batch_np = np.vstack([
+                            events_t[prev_event_idx:current_event_idx],
+                            events["x"][prev_event_idx:current_event_idx],
+                            events["y"][prev_event_idx:current_event_idx],
+                            events["p"][prev_event_idx:current_event_idx]
+                        ]).T
+                        event_batch = torch.from_numpy(event_batch_np).to(device)
+                    else:
+                        event_batch = torch.empty((0, 4), device=device)
+                else:
+                    current_event_idx = np.searchsorted(events_t, pose[0], side="left")
+                    event_batch = torch.from_numpy(events[prev_event_idx:current_event_idx]).to(device)
+            elif args.dataset_family == "eds":
+                if is_h5_events:
+                    current_event_idx = get_next_h5_event_idx(events_t, prev_event_idx, pose[0] * 1e6, include_events_equal_pose=True)
+                    if current_event_idx > prev_event_idx:
+                        event_batch_np = np.vstack([
+                            (events_t[prev_event_idx:current_event_idx] - first_event_t) * 1e-6,
+                            events["x"][prev_event_idx:current_event_idx],
+                            events["y"][prev_event_idx:current_event_idx],
+                            events["p"][prev_event_idx:current_event_idx]
+                        ]).T
+                        event_batch = torch.from_numpy(event_batch_np).to(device)
+                    else:
+                        event_batch = torch.empty((0, 4), device=device)
+                else:
+                    current_event_idx = np.searchsorted(events_t, pose[0], side="right")
+                    event_batch = torch.from_numpy(np.vstack([
+                        (events_t[prev_event_idx:current_event_idx] - first_event_t),
+                        events[prev_event_idx:current_event_idx, 1],
+                        events[prev_event_idx:current_event_idx, 2],
+                        events[prev_event_idx:current_event_idx, 3]
+                    ]).T).to(device)
             if len(event_batch) > 0:
                 ts_gen.batch_update(event_batch)
 
@@ -267,7 +312,8 @@ def calculate_auc(results, auc_threshold_list):
         last_index = np.searchsorted(results["r_error"], thr)
         y = recall[:last_index] + [recall[last_index-1]]
         x = results["r_error"][:last_index] + [thr]
-        aucs.append(np.trapezoid(y, x) / thr)
+        trapz_fn = getattr(np, "trapezoid", np.trapz)
+        aucs.append(trapz_fn(y, x) / thr)
     print(f"AUCs for {auc_threshold_list}: {aucs}.")
 
     return aucs
@@ -293,29 +339,35 @@ parser.add_argument('--compile', default=False, action=argparse.BooleanOptionalA
 args = parser.parse_args()
 
 if not args.dataset_name:
-    args.dataset_name = os.path.basename(os.path.normpath(args.dataset_path))
+    path_name = os.path.basename(os.path.normpath(args.dataset_path))
+    if path_name == "datasets":
+        path_name = os.path.basename(os.path.dirname(os.path.normpath(args.dataset_path)))
+    args.dataset_name = path_name
     print(f"Evaluating on dataset {args.dataset_name}.")
 
-supported_datasets = ["ecd", "eds"]
+dataset_alias = {
+    "ecd": "ecd",
+    "ecd_30hz": "ecd",
+    "eds": "eds",
+    "eds_30hz": "eds",
+}
+supported_datasets = list(dataset_alias.keys())
 assert args.dataset_name in supported_datasets, f"Datset {args.dataset_name} not supported. Please use one of {supported_datasets}."
+args.dataset_family = dataset_alias[args.dataset_name]
 
 if not args.sequence_names:  # Use default sequences
-    if args.dataset_name == "ecd":
+    if args.dataset_family == "ecd":
         args.sequence_names = ["boxes_6dof", "boxes_rotation", "poster_6dof", "poster_rotation", "shapes_6dof", "shapes_rotation"]
-    elif args.dataset_name == "eds":
+    elif args.dataset_family == "eds":
         args.sequence_names = ["peanuts_dark", "peanuts_light", "rocket_earth_light", "rocket_earth_dark", "ziggy_and_fuzz", "ziggy_and_fuzz_hdr", "peanuts_running", "all_characters"]
 
-if args.dataset_name == "ecd":
+if args.dataset_family == "ecd":
     ts_shape = [180, 240]
     pose_file_name = "groundtruth.txt"
-    events_file_name = "events.txt"
-    image_timestampes_file_name = "images.txt"
     ransac_threshold = 1.0
-elif args.dataset_name == "eds":
+elif args.dataset_family == "eds":
     ts_shape = [480, 640]
     pose_file_name = "stamped_groundtruth.txt"
-    events_file_name = "events.h5"
-    image_timestampes_file_name = "images_timestamps.txt"
     ransac_threshold = 3.0
 
 # Time measurement
@@ -379,7 +431,7 @@ else:
         model = SuperEventFullRes(config, tracing=args.compile)
     else:
         model = SuperEvent(config, tracing=args.compile)
-    model.load_state_dict(torch.load(args.model, weights_only=True))
+    model.load_state_dict(torch.load(args.model))
     model.to(device)
     model.eval()
     print("Loaded model weights from", args.model)
@@ -388,7 +440,13 @@ else:
         model = torch.compile(model.to(torch.float16), backend="inductor", mode="max-autotune")
         print("Compiled model")
 
+dataset_sequences_path = os.path.join(args.dataset_path, "datasets")
+if not os.path.isdir(dataset_sequences_path):
+    dataset_sequences_path = args.dataset_path
+
 calib_path = os.path.join(args.dataset_path, "calib.txt")
+if not os.path.exists(calib_path):
+    calib_path = os.path.join(args.dataset_path, "intrinsic.txt")
 calib = np.genfromtxt(calib_path)
 print(f"Loaded calibration from {calib_path}.")
 camera_matrix, distortion_coeffs = helpers.get_camera_matrix_and_distortion_coeffs(calib)
@@ -397,16 +455,18 @@ results = {"r_error": [], "inlier_ratio": [], "gt_rot": [], "dt": []}
 deg_intervals = np.array(range(0, 45, 1)) + 1
 for sequence in args.sequence_names:
     # Load sequence data
-    sequence_path = os.path.join(args.dataset_path, sequence)
+    sequence_path = os.path.join(dataset_sequences_path, sequence)
     poses = np.genfromtxt(os.path.join(sequence_path, pose_file_name))
     print(f"Loaded poses for sequence {sequence}.")
 
     if args.kpts_dir:
-        if args.dataset_name == "eds":
-            event_t = h5py.File(os.path.join(sequence_path, events_file_name), 'r')["t"]
+        if args.dataset_family == "eds":
+            event_file = h5py.File(os.path.join(sequence_path, "events.h5"), 'r')
+            event_t = event_file["t"]
             first_event_time = event_t[0] * 1e-6
             last_event_time = event_t[-1] * 1e-6 - first_event_time
             poses[:, 0] -= first_event_time
+            event_file.close()
         else: 
             # Avoid loading .txt, none of the approaches failed for this dataset
             last_event_time = np.inf
@@ -439,19 +499,27 @@ for sequence in args.sequence_names:
             ts_vis_list = len(pred_list) * [np.zeros(ts_shape, dtype=np.uint8)]
     else:
         # Get keypoints with 
-        if args.dataset_name == "ecd":
-            events = read_csv(os.path.join(sequence_path, events_file_name), header='infer', delimiter=" ", usecols=range(4)).to_numpy()
-            start_time = poses[np.argmax(poses[:, 0] > events[0, 0].item() + np.max(args.model_delta_t)), 0]
-            end_time = min(events[-1, 0].item(), poses[-1, 0])
-        elif args.dataset_name == "eds":
-            events = h5py.File(os.path.join(sequence_path, events_file_name), 'r')
-            os.path.join(os.path.join(sequence_path, events_file_name))
+        if args.dataset_family == "ecd":
+            txt_events_path = os.path.join(sequence_path, "events.txt")
+            h5_events_path = os.path.join(sequence_path, "events.h5")
+            if os.path.exists(txt_events_path):
+                events = read_csv(txt_events_path, header='infer', delimiter=" ", usecols=range(4)).to_numpy()
+                start_time = poses[np.argmax(poses[:, 0] > events[0, 0].item() + np.max(args.model_delta_t)), 0]
+                end_time = min(events[-1, 0].item(), poses[-1, 0])
+            else:
+                events = h5py.File(h5_events_path, 'r')
+                start_time = poses[np.argmax(poses[:, 0] > events['t'][0] + np.max(args.model_delta_t)), 0]
+                end_time = min(events['t'][-1], poses[-1, 0])
+        elif args.dataset_family == "eds":
+            events = h5py.File(os.path.join(sequence_path, "events.h5"), 'r')
             start_time = poses[np.argmax(poses[:, 0] > events['t'][0] * 1e-6 + np.max(args.model_delta_t)), 0]
             end_time = min(events['t'][-1] * 1e-6, poses[-1, 0])
         print(f"Loaded events for sequence {sequence}.")
         pred_list, ts_vis_list, model_inference_time, model_inference_iterations, nms_time, nms_iterations = \
             predict_keypoints(args, config, ts_shape, model, events, poses, start_time, end_time, 
                               cropped_shape=cropped_shape, compiled=args.compile)
+        if isinstance(events, h5py.File):
+            events.close()
 
         total_model_inference_time += model_inference_time
         total_model_inference_iterations += model_inference_iterations
@@ -469,6 +537,6 @@ aucs = calculate_auc(results, args.auc_thresholds)
 
 improved_ratio = np.count_nonzero(np.array(results["r_error"]) < np.array(results["gt_rot"])) / len(results["gt_rot"])
 print(f"Ratio of improved poses: {improved_ratio}")
-print(f"Average inlier ratio: {np.mean(results["inlier_ratio"])}")
+print(f"Average inlier ratio: {np.mean(results['inlier_ratio'])}")
 print(f"Average inference time of model: {total_model_inference_time / total_model_inference_iterations}")
 print(f"Average runtime time of NMS: {total_nms_time / total_nms_iterations}")
