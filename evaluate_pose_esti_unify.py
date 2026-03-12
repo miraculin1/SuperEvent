@@ -308,6 +308,62 @@ def _load_niu(scene_name, scene_data_dir, tartan_base_dir, raw_bag_dir):
     return poses, timestamp_pairs
 
 
+def _build_event_accum_image(xs, ys, ps, shape):
+    """Build accumulation image with plotting.py style normalization (uint8)."""
+    h, w = int(shape[0]), int(shape[1])
+    img = np.zeros((h, w), dtype=np.float32)
+    if len(xs) == 0:
+        return img.astype(np.uint8)
+
+    xs = np.asarray(xs, dtype=np.int64)
+    ys = np.asarray(ys, dtype=np.int64)
+    valid = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+    if not np.any(valid):
+        return img.astype(np.uint8)
+
+    xs = xs[valid]
+    ys = ys[valid]
+    np.add.at(img, (ys, xs), 1.0)
+
+    vmax = float(np.max(img))
+    if vmax <= 1e-6:
+        return np.zeros_like(img, dtype=np.uint8)
+    img = (img / vmax) * 255.0
+    img = np.clip(img, 0.0, 255.0)
+    return img.astype(np.uint8)
+
+
+def _sym_epi_err_numpy(pts0, pts1, E, K):
+    """Squared symmetric epipolar distance, aligned with src/utils/metrics.py."""
+    if len(pts0) == 0:
+        return np.zeros((0,), dtype=np.float32)
+    pts0 = np.asarray(pts0, dtype=np.float64)
+    pts1 = np.asarray(pts1, dtype=np.float64)
+    K = np.asarray(K, dtype=np.float64)
+    pts0_n = (pts0 - K[[0, 1], [2, 2]][None]) / K[[0, 1], [0, 1]][None]
+    pts1_n = (pts1 - K[[0, 1], [2, 2]][None]) / K[[0, 1], [0, 1]][None]
+    pts0_h = np.concatenate([pts0_n, np.ones((len(pts0_n), 1), dtype=np.float64)], axis=1)
+    pts1_h = np.concatenate([pts1_n, np.ones((len(pts1_n), 1), dtype=np.float64)], axis=1)
+
+    Ep0 = pts0_h @ E.T
+    p1Ep0 = np.sum(pts1_h * Ep0, axis=-1)
+    Etp1 = pts1_h @ E
+    denom = (Ep0[:, 0] ** 2 + Ep0[:, 1] ** 2) + (Etp1[:, 0] ** 2 + Etp1[:, 1] ** 2)
+    denom = np.clip(denom, 1e-12, None)
+    d = p1Ep0 ** 2 * (1.0 / np.clip(Ep0[:, 0] ** 2 + Ep0[:, 1] ** 2, 1e-12, None) +
+                      1.0 / np.clip(Etp1[:, 0] ** 2 + Etp1[:, 1] ** 2, 1e-12, None))
+    del denom
+    return d.astype(np.float32)
+
+
+def _skew(v):
+    v = np.asarray(v, dtype=np.float64).reshape(3)
+    return np.array(
+        [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]],
+        dtype=np.float64,
+    )
+
+
 def predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, start_time, end_time, cropped_shape=None, compiled=False):
     if cropped_shape is None:
         cropped_shape = ts_shape
@@ -345,6 +401,7 @@ def predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, st
 
             kpts_pair = []
             desc_pair = []
+            ts_pair = []
             # Skip if not in experiment time range
             if min(timestamp_pair) < start_time:
                 print(f"[WARN] not started yet(start: {start_time}, ts: {min(timestamp_pair)}")
@@ -355,23 +412,32 @@ def predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, st
 
             for timestamp in timestamp_pair:
                 # Feed events in batches
+                x_np = np.array([], dtype=np.int64)
+                y_np = np.array([], dtype=np.int64)
+                p_np = np.array([], dtype=np.int64)
                 if args.dataset_name == "ecd":
                     #  current_event_idx = torch.argmax(torch.clamp(events[:, 0], max=pose[0]))
                     #  event_batch = events[prev_event_idx:current_event_idx]
                     current_event_idx = np.argmax(events_t > timestamp)
                     # time stamp is determined by the pose rate(200hz)
                     prev_event_idx = np.argmax(events_t > timestamp - 0.005)
+                    x_np = np.asarray(events['x'][prev_event_idx:current_event_idx])
+                    y_np = np.asarray(events['y'][prev_event_idx:current_event_idx])
+                    p_np = np.asarray(events['p'][prev_event_idx:current_event_idx])
                     event_batch = torch.from_numpy(np.vstack([(events_t[prev_event_idx:current_event_idx] - events_t[0]),
-                                                               events['x'][prev_event_idx:current_event_idx],
-                                                               events['y'][prev_event_idx:current_event_idx],
-                                                               events['p'][prev_event_idx:current_event_idx]]).T).to(device)
+                                                               x_np,
+                                                               y_np,
+                                                               p_np]).T).to(device)
                 elif args.dataset_name in ["eds", "niu"]:
                     prev_event_idx = np.argmax(events_t > (timestamp - 0.0068) * 1e6)
                     current_event_idx = np.argmax(events_t > timestamp * 1e6)
+                    x_np = np.asarray(events['x'][prev_event_idx:current_event_idx])
+                    y_np = np.asarray(events['y'][prev_event_idx:current_event_idx])
+                    p_np = np.asarray(events['p'][prev_event_idx:current_event_idx])
                     event_batch = torch.from_numpy(np.vstack([(events_t[prev_event_idx:current_event_idx] - events_t[0]) * 1e-6,
-                                                               events['x'][prev_event_idx:current_event_idx],
-                                                               events['y'][prev_event_idx:current_event_idx],
-                                                               events['p'][prev_event_idx:current_event_idx]]).T).to(device)
+                                                               x_np,
+                                                               y_np,
+                                                               p_np]).T).to(device)
                 if len(event_batch) > 0:
                     ts_gen.batch_update(event_batch)
 
@@ -425,10 +491,21 @@ def predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, st
 
 
                 if args.visualize:
-                    # Save for visualization
-                    ts_vis_list.append(cv2.cvtColor(visualization.ts2image(ts[0].detach().cpu().numpy().transpose(1,2,0)), cv2.COLOR_BGR2GRAY))
+                    # Legacy debug view uses TS rendering.
+                    ts_img = cv2.cvtColor(
+                        visualization.ts2image(ts[0].detach().cpu().numpy().transpose(1, 2, 0)),
+                        cv2.COLOR_BGR2GRAY,
+                    )
+                    ts_vis_list.append(ts_img)
+                if args.vis_dump_path:
+                    # For exported visualization, use event accumulation image instead of TS.
+                    accum_img = _build_event_accum_image(x_np, y_np, p_np, ts_shape)
+                    ts_pair.append(accum_img)
 
-            pred_list.append({"t_pair": timestamp_pair, "kpts_pair": kpts_pair, "desc_pair": desc_pair})
+            item = {"t_pair": timestamp_pair, "kpts_pair": kpts_pair, "desc_pair": desc_pair}
+            if args.vis_dump_path:
+                item["ts_pair"] = ts_pair
+            pred_list.append(item)
 
     return pred_list, ts_vis_list, model_inference_time, model_inference_iterations, nms_time, nms_iterations
 
@@ -456,7 +533,16 @@ def process_tracked_keypoints(kpts, num_keypoints_per_step, poses, start_time, e
                           "ids": kpts_step[:, 0], "gt_t": pose[1:4], "gt_rot": pose[4:8]})
     return pred_list
 
-def calculate_pose_estimation_error(pred_list, poses, deg_intervals, max_delta_t, ransac_threshold=3.0):
+def calculate_pose_estimation_error(
+    pred_list,
+    poses,
+    deg_intervals,
+    max_delta_t,
+    ransac_threshold=3.0,
+    vis_records=None,
+    vis_max_pairs=200,
+    sequence_name="",
+):
     bf = cv2.BFMatcher(cv2.NORM_L2, crossCheck=True)
     results = {"r_error": [], "inlier_ratio": [], "gt_rot": [], "dt": []}
     skip_until_step = 0
@@ -487,6 +573,12 @@ def calculate_pose_estimation_error(pred_list, poses, deg_intervals, max_delta_t
 
         # Estimate pose
         matched_kpts = np.roll(matched_kpts, 1, axis=-1)  # Prediction is (row, column) instead of (x, y)
+        gt_R_mat = (R.from_quat(poses[idx1][4:]).inv() * R.from_quat(poses[idx0][4:])).as_matrix()
+        gt_t_vec = (
+            R.from_quat(poses[idx1][4:]).inv().apply(poses[idx0][1:4] - poses[idx1][1:4])
+        )
+        gt_E = _skew(gt_t_vec) @ gt_R_mat
+        epi_errs = _sym_epi_err_numpy(matched_kpts[:, 0], matched_kpts[:, 1], gt_E, camera_matrix)
         try:
             num_inliers, E, est_R, est_t, ransac_mask = cv2.recoverPose(points1=matched_kpts[:, 0].astype(np.float64), points2=matched_kpts[:, 1].astype(np.float64),
                                                                         cameraMatrix1=camera_matrix, cameraMatrix2=camera_matrix,
@@ -504,10 +596,29 @@ def calculate_pose_estimation_error(pred_list, poses, deg_intervals, max_delta_t
         else:  # Recovering pose failed
             error_angle_deg = 180  # max error
 
+        inlier_ratio = num_inliers / max(len(matched_kpts), 1)
         results["r_error"].append(error_angle_deg)
-        results["inlier_ratio"].append(num_inliers / max(len(matched_kpts), 1))  # prevent devision by zero
+        results["inlier_ratio"].append(inlier_ratio)  # prevent devision by zero
         results["gt_rot"].append(abs_gt_rot_deg)
         results["dt"].append(pair_ts[1] - pair_ts[0])
+
+        if vis_records is not None and len(vis_records) < vis_max_pairs and "ts_pair" in pair:
+            if num_inliers > 0:
+                inlier_mask = ransac_mask.astype(bool).reshape(-1)
+            else:
+                inlier_mask = np.zeros((len(matched_kpts),), dtype=bool)
+            vis_records.append({
+                "sequence": sequence_name,
+                "t_pair": np.asarray(pair_ts, dtype=np.float64),
+                "ts0": pair["ts_pair"][0].astype(np.uint8),
+                "ts1": pair["ts_pair"][1].astype(np.uint8),
+                "mkpts0": matched_kpts[:, 0].astype(np.float32),
+                "mkpts1": matched_kpts[:, 1].astype(np.float32),
+                "epi_errs": epi_errs.astype(np.float32),
+                "inliers": inlier_mask.astype(np.uint8),
+                "r_error": float(error_angle_deg),
+                "inlier_ratio": float(inlier_ratio),
+            })
 
         if args.visualize:
             raise NotImplementedError("visualization is disabled due to idx problem")
@@ -575,6 +686,8 @@ if __name__ == "__main__":
     parser.add_argument("--kpts_dir", default="", help="Directory where keypoints are loaded from. If not specified (default), SuperEvent will predict the keypoints.")
     parser.add_argument("--num_kpts_per_step", default=-1, help="Number of keypoints tracked in parallel. Only used when 'kpts_dir' is specified. -1 to infer (default).")
     parser.add_argument('--compile', default=False, action=argparse.BooleanOptionalAction, help="torch.compile model before inference.")
+    parser.add_argument("--vis_dump_path", default="", help="Optional .npz path to dump visualization records (model inference mode only).")
+    parser.add_argument("--vis_max_pairs", default=200, type=int, help="Max number of pairs saved to vis_dump_path.")
     args = parser.parse_args()
 
     if not args.dataset_name:
@@ -685,6 +798,7 @@ if __name__ == "__main__":
     camera_matrix, distortion_coeffs = _load_calibration(calib_path)
 
     results = {"r_error": [], "inlier_ratio": [], "gt_rot": [], "dt": []}
+    vis_records = [] if args.vis_dump_path else None
     deg_intervals = np.array(range(0, 45, 1)) + 1
     for sequence in args.sequence_names:
         # Load sequence data
@@ -766,7 +880,16 @@ if __name__ == "__main__":
             total_nms_iterations += nms_iterations
 
         # Evaluate predictions
-        sequence_results = calculate_pose_estimation_error(pred_list, poses, deg_intervals, args.max_eval_delta_t, ransac_threshold=ransac_threshold)
+        sequence_results = calculate_pose_estimation_error(
+            pred_list,
+            poses,
+            deg_intervals,
+            args.max_eval_delta_t,
+            ransac_threshold=ransac_threshold,
+            vis_records=vis_records,
+            vis_max_pairs=args.vis_max_pairs,
+            sequence_name=sequence,
+        )
 
         for key in results.keys():
             results[key].extend(sequence_results[key])
@@ -781,4 +904,10 @@ if __name__ == "__main__":
     print(f"Average inlier ratio: {np.mean(results['inlier_ratio'])}")
     print(f"Average inference time of model: {avg_model_time}")
     print(f"Average runtime time of NMS: {avg_nms_time}")
+    if args.vis_dump_path:
+        vis_dump_dir = os.path.dirname(args.vis_dump_path)
+        if vis_dump_dir:
+            os.makedirs(vis_dump_dir, exist_ok=True)
+        np.savez_compressed(args.vis_dump_path, records=np.array(vis_records, dtype=object))
+        print(f"Saved visualization records to: {args.vis_dump_path} ({len(vis_records)} pairs)")
     np.savez("/workspace/SuperEvent/angles", angles=angles)
