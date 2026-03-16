@@ -4,6 +4,9 @@ from glob import glob
 import h5py
 import hdf5plugin
 import math
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import os
 from pandas import read_csv
@@ -28,8 +31,6 @@ from datetime import datetime
 
 start_time = datetime.now()
 np.random.seed(42)
-
-angles = []
 
 
 def _closest_idx(poses, target_ts):
@@ -553,7 +554,6 @@ def calculate_pose_estimation_error(
         idx1 = _closest_idx(poses, pair_ts[1])
         gt_rot = R.from_quat(poses[idx1][4:]).inv() * R.from_quat(poses[idx0][4:])
         abs_gt_rot_deg = np.linalg.norm(gt_rot.as_rotvec(degrees=True))
-        angles.append(abs_gt_rot_deg)
         # Match
         if "desc_pair" in pred_list[0].keys():
             desc_pair = pair['desc_pair']
@@ -661,6 +661,46 @@ def calculate_auc(results, auc_threshold_list):
     print(f"AUCs for {auc_threshold_list}: {aucs}.")
 
     return aucs
+
+def summarize_and_plot_gt_rotation_distribution(gt_rot_deg, plot_path, title, bins=45):
+    gt_rot_deg = np.asarray(gt_rot_deg, dtype=np.float64)
+    if gt_rot_deg.size == 0:
+        print(f"No matched pairs found for '{title}', skipping GT angle statistics and plotting.")
+        return
+
+    quantiles = np.percentile(gt_rot_deg, [10, 25, 50, 75, 90])
+    print(f"\nGT angle statistics for {title} (deg):")
+    print(f"  Count: {gt_rot_deg.size}")
+    print(f"  Min/Max: {gt_rot_deg.min():.3f} / {gt_rot_deg.max():.3f}")
+    print(f"  Mean/Std: {gt_rot_deg.mean():.3f} / {gt_rot_deg.std():.3f}")
+    print(
+        f"  P10/P25/P50/P75/P90: {quantiles[0]:.3f} / {quantiles[1]:.3f} / {quantiles[2]:.3f} / "
+        f"{quantiles[3]:.3f} / {quantiles[4]:.3f}"
+    )
+
+    difficulty_ranges = [(0, 5), (5, 10), (10, 20), (20, 30), (30, 45), (45, np.inf)]
+    for left, right in difficulty_ranges:
+        if np.isinf(right):
+            count = np.count_nonzero(gt_rot_deg >= left)
+            label = f">={left} deg"
+        else:
+            count = np.count_nonzero((gt_rot_deg >= left) & (gt_rot_deg < right))
+            label = f"[{left}, {right}) deg"
+        print(f"  {label}: {count} ({count / gt_rot_deg.size * 100:.2f}%)")
+
+    plt.figure(figsize=(10, 5))
+    plt.hist(gt_rot_deg, bins=bins, color="#2A9D8F", edgecolor="black", alpha=0.85)
+    plt.axvline(gt_rot_deg.mean(), color="#E76F51", linestyle="--", linewidth=2, label=f"Mean: {gt_rot_deg.mean():.2f}")
+    plt.axvline(np.median(gt_rot_deg), color="#264653", linestyle="-.", linewidth=2, label=f"Median: {np.median(gt_rot_deg):.2f}")
+    plt.xlabel("Ground-truth relative rotation angle (deg)")
+    plt.ylabel("Number of matched pairs")
+    plt.title(title)
+    plt.grid(alpha=0.25)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(plot_path, dpi=200)
+    plt.close()
+    print(f"Saved GT angle distribution plot to {plot_path}")
 
 
 if __name__ == "__main__":
@@ -798,6 +838,7 @@ if __name__ == "__main__":
     camera_matrix, distortion_coeffs = _load_calibration(calib_path)
 
     results = {"r_error": [], "inlier_ratio": [], "gt_rot": [], "dt": []}
+    sequence_gt_rot = {}
     vis_records = [] if args.vis_dump_path else None
     deg_intervals = np.array(range(0, 45, 1)) + 1
     for sequence in args.sequence_names:
@@ -890,9 +931,29 @@ if __name__ == "__main__":
             vis_max_pairs=args.vis_max_pairs,
             sequence_name=sequence,
         )
+        sequence_gt_rot[sequence] = sequence_results["gt_rot"].copy()
 
         for key in results.keys():
             results[key].extend(sequence_results[key])
+
+    results_dir = os.path.join("evaluation_results", experiment_name)
+    os.makedirs(results_dir, exist_ok=True)
+    print(f"Saving evaluation artifacts to {results_dir}")
+
+    for sequence in args.sequence_names:
+        plot_path = os.path.join(results_dir, f"gt_angle_distribution_{sequence}.png")
+        summarize_and_plot_gt_rotation_distribution(
+            sequence_gt_rot.get(sequence, []),
+            plot_path=plot_path,
+            title=f"GT angle distribution - {sequence}",
+        )
+
+    overall_plot_path = os.path.join(results_dir, "gt_angle_distribution_all_sequences.png")
+    summarize_and_plot_gt_rotation_distribution(
+        results["gt_rot"],
+        plot_path=overall_plot_path,
+        title=f"GT angle distribution - {args.dataset_name} (all sequences)",
+    )
 
     # Calculate auc
     aucs = calculate_auc(results, args.auc_thresholds)
@@ -910,4 +971,3 @@ if __name__ == "__main__":
             os.makedirs(vis_dump_dir, exist_ok=True)
         np.savez_compressed(args.vis_dump_path, records=np.array(vis_records, dtype=object))
         print(f"Saved visualization records to: {args.vis_dump_path} ({len(vis_records)} pairs)")
-    np.savez("/workspace/SuperEvent/angles", angles=angles)
