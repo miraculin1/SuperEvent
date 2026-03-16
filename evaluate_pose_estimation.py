@@ -327,16 +327,22 @@ parser = argparse.ArgumentParser()
 parser.add_argument("dataset_path", help="Root directory of dataset")
 parser.add_argument("--dataset_name", default="", help="Dataset used for evaluation. Supported datasets are Event Camera Dataset ('ecd') and Event-aided Direct Sparse Odometry ('eds').")
 parser.add_argument("--sequence_names", nargs="*", default=[], help="Names of evaluation sequences")
+parser.add_argument("--single_sequence", default="", help="Evaluate only one sequence. Overrides --sequence_names when specified.")
 parser.add_argument("--config", default="config/super_event.yaml", help="Parameter configuration.")
 parser.add_argument("--model", default="", help="Model weights to be evaluated. If not specified, the most recent weights in saved_models/ are used.")
 parser.add_argument("--model_delta_t", nargs="*", default=[0.001, 0.003, 0.01, 0.03, 0.1], type=float, help="Time delta of time surfaces")
 parser.add_argument("--max_eval_delta_t", nargs="*", default=2.0, type=float, help="List of durations between testing the repeatability")
 parser.add_argument("--auc_thresholds",  nargs="*", default=[5.0, 10.0, 20.0], help="Thresholds for AUC evaluation.")
+parser.add_argument("--pose_stride", default=1, type=int, help="Use every N-th pose for faster validation. 1 disables skipping.")
+parser.add_argument("--max_eval_poses", default=-1, type=int, help="Upper limit for number of poses used per sequence. -1 disables limit.")
 parser.add_argument('--visualize', default=False, action=argparse.BooleanOptionalAction, help="Visualize matches, only for debugging")
 parser.add_argument("--kpts_dir", default="", help="Directory where keypoints are loaded from. If not specified (default), SuperEvent will predict the keypoints.")
 parser.add_argument("--num_kpts_per_step", default=-1, help="Number of keypoints tracked in parallel. Only used when 'kpts_dir' is specified. -1 to infer (default).")
 parser.add_argument('--compile', default=False, action=argparse.BooleanOptionalAction, help="torch.compile model before inference.")
 args = parser.parse_args()
+
+assert args.pose_stride > 0, "--pose_stride must be > 0."
+assert args.max_eval_poses == -1 or args.max_eval_poses > 0, "--max_eval_poses must be -1 or > 0."
 
 if not args.dataset_name:
     path_name = os.path.basename(os.path.normpath(args.dataset_path))
@@ -360,6 +366,9 @@ if not args.sequence_names:  # Use default sequences
         args.sequence_names = ["boxes_6dof", "boxes_rotation", "poster_6dof", "poster_rotation", "shapes_6dof", "shapes_rotation"]
     elif args.dataset_family == "eds":
         args.sequence_names = ["peanuts_dark", "peanuts_light", "rocket_earth_light", "rocket_earth_dark", "ziggy_and_fuzz", "ziggy_and_fuzz_hdr", "peanuts_running", "all_characters"]
+if args.single_sequence:
+    args.sequence_names = [args.single_sequence]
+    print(f"Single sequence mode enabled: {args.single_sequence}")
 
 if args.dataset_family == "ecd":
     ts_shape = [180, 240]
@@ -457,6 +466,14 @@ for sequence in args.sequence_names:
     # Load sequence data
     sequence_path = os.path.join(dataset_sequences_path, sequence)
     poses = np.genfromtxt(os.path.join(sequence_path, pose_file_name))
+    original_num_poses = len(poses)
+    if args.pose_stride > 1:
+        poses = poses[::args.pose_stride]
+    if args.max_eval_poses > 0 and len(poses) > args.max_eval_poses:
+        sampled_idxs = np.linspace(0, len(poses) - 1, args.max_eval_poses, dtype=int)
+        poses = poses[sampled_idxs]
+    if len(poses) != original_num_poses:
+        print(f"Fast validation pose sampling for {sequence}: {original_num_poses} -> {len(poses)} poses (stride={args.pose_stride}, max_eval_poses={args.max_eval_poses}).")
     print(f"Loaded poses for sequence {sequence}.")
 
     if args.kpts_dir:
