@@ -379,7 +379,7 @@ def predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, st
         events_t = np.array(events['t'], dtype=np.int64)
 
     print("Starting event loop.")
-    current_event_idx = 0
+    history_span_sec = float(1)
     pred_list = []
     ts_vis_list = []
 
@@ -412,33 +412,43 @@ def predict_keypoints(args, config, ts_shape, model, events, timestamp_pairs, st
                 break
 
             for timestamp in timestamp_pair:
-                # Feed events in batches
+                # Build TS from scratch with enough historical events before current timestamp.
                 x_np = np.array([], dtype=np.int64)
                 y_np = np.array([], dtype=np.int64)
                 p_np = np.array([], dtype=np.int64)
+                event_batch = torch.empty((0, 4), dtype=torch.float32, device=device)
                 if args.dataset_name == "ecd":
-                    #  current_event_idx = torch.argmax(torch.clamp(events[:, 0], max=pose[0]))
-                    #  event_batch = events[prev_event_idx:current_event_idx]
-                    current_event_idx = np.argmax(events_t > timestamp)
-                    # time stamp is determined by the pose rate(200hz)
-                    prev_event_idx = np.argmax(events_t > timestamp - 0.005)
-                    x_np = np.asarray(events['x'][prev_event_idx:current_event_idx])
-                    y_np = np.asarray(events['y'][prev_event_idx:current_event_idx])
-                    p_np = np.asarray(events['p'][prev_event_idx:current_event_idx])
-                    event_batch = torch.from_numpy(np.vstack([(events_t[prev_event_idx:current_event_idx] - events_t[0]),
-                                                               x_np,
-                                                               y_np,
-                                                               p_np]).T).to(device)
+                    prev_event_idx = int(np.searchsorted(events_t, timestamp - history_span_sec, side="left"))
+                    current_event_idx = int(np.searchsorted(events_t, timestamp, side="right"))
+                    x_np = np.asarray(events['x'][prev_event_idx:current_event_idx], dtype=np.int64)
+                    y_np = np.asarray(events['y'][prev_event_idx:current_event_idx], dtype=np.int64)
+                    p_np = np.asarray(events['p'][prev_event_idx:current_event_idx], dtype=np.int64)
+                    t_slice = np.asarray(events_t[prev_event_idx:current_event_idx], dtype=np.float64)
+                    if len(t_slice) > 0:
+                        event_batch_np = np.vstack([
+                            t_slice - t_slice[0],
+                            x_np,
+                            y_np,
+                            p_np,
+                        ]).T.astype(np.float32, copy=False)
+                        event_batch = torch.from_numpy(event_batch_np).to(device)
                 elif args.dataset_name in ["eds", "niu"]:
-                    prev_event_idx = np.argmax(events_t > (timestamp - 0.0068) * 1e6)
-                    current_event_idx = np.argmax(events_t > timestamp * 1e6)
-                    x_np = np.asarray(events['x'][prev_event_idx:current_event_idx])
-                    y_np = np.asarray(events['y'][prev_event_idx:current_event_idx])
-                    p_np = np.asarray(events['p'][prev_event_idx:current_event_idx])
-                    event_batch = torch.from_numpy(np.vstack([(events_t[prev_event_idx:current_event_idx] - events_t[0]) * 1e-6,
-                                                               x_np,
-                                                               y_np,
-                                                               p_np]).T).to(device)
+                    prev_event_idx = int(np.searchsorted(events_t, (timestamp - history_span_sec) * 1e6, side="left"))
+                    current_event_idx = int(np.searchsorted(events_t, timestamp * 1e6, side="right"))
+                    x_np = np.asarray(events['x'][prev_event_idx:current_event_idx], dtype=np.int64)
+                    y_np = np.asarray(events['y'][prev_event_idx:current_event_idx], dtype=np.int64)
+                    p_np = np.asarray(events['p'][prev_event_idx:current_event_idx], dtype=np.int64)
+                    t_slice = np.asarray(events_t[prev_event_idx:current_event_idx], dtype=np.float64)
+                    if len(t_slice) > 0:
+                        event_batch_np = np.vstack([
+                            (t_slice - t_slice[0]) * 1e-6,
+                            x_np,
+                            y_np,
+                            p_np,
+                        ]).T.astype(np.float32, copy=False)
+                        event_batch = torch.from_numpy(event_batch_np).to(device)
+
+                ts_gen.reset()
                 if len(event_batch) > 0:
                     ts_gen.batch_update(event_batch)
 

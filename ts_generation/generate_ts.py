@@ -40,6 +40,10 @@ class TsGenerator:
                 self.fisheye_lens_used = False
 
         # Initialize time stamp tracking
+        self.time_stamps = None
+        self.reset()
+
+    def reset(self):
         self.time_stamps = torch.zeros(self.settings["shape"] + [2, 1], dtype=torch.float32).to(self.device)
     
     def update(self, t, x, y, p):
@@ -47,6 +51,9 @@ class TsGenerator:
         self.time_stamps[x, y, p] = t
 
     def batch_update(self, event_batch):
+        if event_batch.numel() == 0:
+            return
+
         # Only keep events with same x, y, p with lastest t
         sort_values = event_batch[:, 1] * 2 * torch.max(event_batch[:, 2] + 1) + event_batch[:, 2] * 2 + event_batch[:, 3]
         sort_values, sort_indeces = torch.sort(sort_values, dim=0, stable=True)
